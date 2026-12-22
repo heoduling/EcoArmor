@@ -8,6 +8,7 @@ import com.willfp.eco.core.items.TestableItem
 import com.willfp.ecoarmor.commands.CommandEcoArmor
 import com.willfp.ecoarmor.display.ArmorDisplay
 import com.willfp.ecoarmor.libreforge.ConditionIsWearingSet
+import com.willfp.ecoarmor.sets.ArmorEquipment
 import com.willfp.ecoarmor.sets.ArmorSetEquipSoundListeners
 import com.willfp.ecoarmor.sets.ArmorSets
 import com.willfp.ecoarmor.sets.ArmorUtils
@@ -83,6 +84,13 @@ class EcoArmorPlugin : LibreforgePlugin() {
     }
 
     override fun handleEnable() {
+        ArmorEquipment.initialize()
+        // An enable with existing players has no further join event for those sessions.
+        for (player in server.onlinePlayers) {
+            player.scheduler.run(this, {
+                if (isEnabled && player.isOnline) ArmorUtils.openSession(player)
+            }, null)
+        }
         registerSpecificHolderProvider<LivingEntity> {
             ArmorUtils.getActiveHolders(it)
         }
@@ -94,13 +102,13 @@ class EcoArmorPlugin : LibreforgePlugin() {
 
     override fun handleReload() {
         removeRetiredItems(ArmorSets.itemKeys + Tiers.itemKeys)
-        ArmorUtils.clearCache()
         scheduler.runLater(2) {
             DiscoverRecipeListener.reloadRecipeCache()
         }
     }
 
     override fun handleDisable() {
+        ArmorUtils.closeSessions()
         removeRetiredItems(emptySet())
     }
 

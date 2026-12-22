@@ -84,11 +84,11 @@ These measurements are per-call allocation and wall-clock microbenchmarks, not
 whole-server CPU, resident heap, production MSPT, or a production saving guarantee.
 The original production JAR is the oracle; recompiling the baseline is not a substitute.
 
-### 2026.27-6 build
+### 2026.27.10 build
 
 Use the included compile-only SchedulerHelper API and the expanded mizuki 26.2 server
-JAR from commit f44c27e. The latter is the file under `versions/26.2`, with SHA-256
-`de89a7a8bd0611b2e3fd1c14f0905748c8765a1e1e1b2623d7ab43a5e9493981`.
+JAR from commit 3893397. The latter is the file under `versions/26.2`, with SHA-256
+`5e572b220d0d97a1baa7dfae317e4061f50a343f460d1daafc4b052c4c31a809`.
 
 ```powershell
 $scheduler = (Resolve-Path -LiteralPath 'verification/build-api/scheduler-api.jar').Path
@@ -96,11 +96,22 @@ $core = (Resolve-Path -LiteralPath '<isolated-server>/versions/26.2/shiroha-26.2
 .\gradlew.bat clean check shadowJar "-Plibreforge-api-jar=$scheduler" "-Pmizuki-core-jar=$core"
 ```
 
-Use the root `build/libs/EcoArmor-2026.27-6-all.jar`. The Java target is 21, the
+Use the root `build/libs/EcoArmor-2026.27.10-all.jar`. The Java target is 21, the
 Paper API is 1.21.8, and the isolated mizuki runtime uses Java 25. The core is a
 compile-only dependency. At runtime the empty-armor optimization checks the
-server build and equipment implementation before using native slots. The Bukkit
-snapshot remains the fallback.
+required signatures on enable. The first eligible owning region checks a detached
+armor stand against Bukkit with empty, single-slot and cleared samples. No world
+spawn or live gear change is needed. Check the pending and enabled log lines,
+then compare all 16 masks and custom views with Bukkit. On linkage failure or
+sample mismatch expect one warning and four-slot Bukkit snapshots. Players
+always take the Bukkit path.
+
+For 2026.27.8, also simulate an unavailable getHolder or a one-off unsupported
+native slot read. The same call must still see the Bukkit snapshot. Repeat with
+a full set and verify all five holders, then check an unaffected empty entity.
+A failed detached factory on its owning region must disable only this fast path
+on the first call. Check that actual off-region access and persistent failures
+in the Bukkit snapshot still propagate. Build identifiers above only document the inputs.
 
 For reload retention, compare the published -4 JAR and the candidate on the same
 isolated core and fixtures. Add and remove four distinct set/tier IDs via
@@ -116,3 +127,23 @@ exact objects under both keys. EcoArmor verifies ownership and removes the
 original entry in one operation against eco's concurrent item registry. The
 compatible registry layout is verified on eco 2026.28. If unavailable, EcoArmor
 logs a warning and leaves the external registry entries in place.
+
+### Equipped reload regression (2026.27.9)
+
+Record equip and unequip events and client sound packets on a connected player.
+Compare a no-reload control with an unchanged full set across repeated reloads.
+Check the first removal both immediately after reload and after a normal poll.
+Also exercise advanced gear, removal of the configured set and logout. Verify
+that event objects resolve the active definitions and that reloading alone
+does not emit an equip sound. Inspect UUID history after disconnect.
+
+### Session and burst regression (2026.27.10)
+
+Run EcoArmorProbe with the original 2026.27.9 JAR as ecoarmor.baseline.
+Step 4 of eventStep deliberately scans empty → advanced → empty in one tick.
+The .9 reference emits a seventh, unmatched unequip. Require exactly the six
+stable notifications on the candidate. Check the same sequence with normal
+provider registration, a later quit listener calling getActiveHolders, and a
+relogin with retained gear. Verify a removed definition restored without any
+gear change does not produce a second equip. While it is missing, removing
+the gear should allow a subsequent real equip after restoration.

@@ -286,7 +286,19 @@ public final class EcoArmorProbe extends JavaPlugin implements Listener {
         if(step==5){
             recording=false;trace.addAll(events);
             if(baseline){oldEventTrace.clear();oldEventTrace.addAll(trace);eventSequence(p,false);}
-            else {check(oldEventTrace.equals(trace),"event trace "+oldEventTrace+" vs "+trace);check(!trace.isEmpty(),"events observed");getLogger().info("[EA] EVENTS "+trace);nativeSequence(p);}
+            else {
+                // Step 4 starts and ends empty in one tick. The .9 baseline
+                // incorrectly sends an unmatched advanced unequip for that burst.
+                var expected = List.of("equip:probe_a:false", "unequip:probe_a:false",
+                        "equip:probe_a:true", "unequip:probe_a:true",
+                        "equip:probe_b:false", "unequip:probe_b:false");
+                var legacy = new ArrayList<>(expected);
+                legacy.add("unequip:probe_a:true");
+                check(oldEventTrace.equals(legacy), "unexpected .9 baseline " + oldEventTrace);
+                check(trace.equals(expected), "event trace " + trace + " expected " + expected);
+                getLogger().info("[EA] EVENTS " + trace);
+                nativeSequence(p);
+            }
             return;
         }
         // baseline first; the normal provider may also run, so clear candidate state on baseline rounds.

@@ -8,7 +8,6 @@ import com.willfp.ecoarmor.upgrades.Tier
 import com.willfp.ecoarmor.upgrades.Tiers
 import com.willfp.libreforge.Holder
 import com.willfp.libreforge.ProvidedHolder
-import com.willfp.libreforge.SchedulerHelper
 import com.willfp.libreforge.SimpleProvidedHolder
 import org.bukkit.NamespacedKey
 import org.bukkit.attribute.Attribute
@@ -19,32 +18,48 @@ import org.bukkit.inventory.EquipmentSlotGroup
 import org.bukkit.inventory.ItemStack
 import org.bukkit.inventory.meta.ItemMeta
 import org.bukkit.persistence.PersistentDataType
+import java.lang.ref.WeakReference
 import java.util.*
 import java.util.concurrent.ConcurrentHashMap
 
 object ArmorUtils {
 
-    private data class CachedSetState(val set: ArmorSet?, val advanced: Boolean)
-
-    /**
-     * Cache of sets on players.
-     */
-    private val setCache = ConcurrentHashMap<Player, CachedSetState>()
-
-    /**
-     * Remove a player from the set cache. Called on quit.
-     */
-    @JvmStatic
-    fun removeFromCache(player: Player) {
-        setCache.remove(player)
+    // Only a join (or enable with existing players) admits a session. A holder
+    // query from a later quit listener must be read-only even while isOnline is true.
+    private class Session(val owner: WeakReference<Player>) {
+        // Only the player's entity thread mutates these fields.
+        var notified: Worn? = null
+        var pending = false
     }
 
-    /**
-     * Clear the player set cache. Called on reload/disable.
-     */
+    private class Worn(val id: String, val advanced: Boolean, var required: Int)
+
+    private val setCache = ConcurrentHashMap<UUID, Session>()
+
+    internal fun openSession(player: Player) {
+        setCache.compute(player.uniqueId) { _, old ->
+            old?.takeIf { it.owner.get() === player } ?: Session(WeakReference(player))
+        }
+    }
+
+    internal fun closeSession(player: Player) {
+        val session = setCache[player.uniqueId] ?: return
+        if (session.owner.get() === player) setCache.remove(player.uniqueId, session)
+    }
+
+    internal fun closeSessions() = setCache.clear()
+
+    /** Reset notification history without ending the player's session. */
+    @JvmStatic
+    fun removeFromCache(player: Player) {
+        setCache.computeIfPresent(player.uniqueId) { _, old ->
+            if (old.owner.get() === player) Session(old.owner) else old
+        }
+    }
+
     @JvmStatic
     fun clearCache() {
-        setCache.clear()
+        setCache.replaceAll { _, old -> Session(old.owner) }
     }
 
     /**
@@ -167,46 +182,71 @@ object ArmorUtils {
         }
 
         if (entity is Player) {
-            val oldState = setCache[entity]
-            val newSet = set?.armorSet
-
-            if (oldState?.set != newSet || oldState?.advanced != advanced) {
-                // Update cache immediately so subsequent calls see correct state
-                setCache[entity] = CachedSetState(newSet, advanced)
-
-                // Defer event firing to next tick to avoid re-entrancy from listeners
-                // Also ensure thread safety in Folia environment
-                val player = entity
-                val oldAdvanced = oldState?.advanced ?: false
-                
-                // Run on player's entity scheduler to ensure thread safety in Folia
-                SchedulerHelper.runTask(plugin, player, Runnable {
-                    if (!player.isOnline) return@Runnable
-
-                    // Re-validate state when actually executing to prevent race conditions
-                    val currentState = getSetOnEntity(player)
-                    val currentAdvanced = isWearingAdvanced(player)
-                    
-                    // Only fire events if state still matches expected values
-                    if (currentState == newSet && currentAdvanced == advanced) {
-                        if (oldState?.set != null) {
-                            plugin.server.pluginManager.callEvent(
-                                PlayerArmorSetUnequipEvent(player, oldState.set, oldAdvanced)
-                            )
-                        }
-                        if (newSet != null) {
-                            plugin.server.pluginManager.callEvent(
-                                PlayerArmorSetEquipEvent(player, newSet, advanced)
-                            )
-                        }
-                    }
-                })
-            }
+            observe(entity, equipment, fullSet, advanced)
         }
 
         return holders
     }
 
+    // A removed definition cannot supply an unequip event. Preserve the last
+    // notification only while its required marked pieces are still worn.
+    private fun unchanged(old: Worn?, items: List<ItemStack?>, set: ArmorSet?, advanced: Boolean): Boolean {
+        if (old == null) return set == null
+        if (set != null) {
+            if (set.id != old.id || advanced != old.advanced) return false
+            old.required = set.setRequirements
+            return true
+        }
+        if (ArmorSets.getByID(old.id) != null) return false
+        var count = 0
+        for (item in items) {
+            if (item?.persistentDataContainer?.get(plugin.setKey, PersistentDataType.STRING) == old.id &&
+                ++count >= old.required) return true
+        }
+        return false
+    }
+
+    private fun observe(player: Player, items: List<ItemStack?>, set: ArmorSet?, advanced: Boolean) {
+        val session = setCache[player.uniqueId] ?: return
+        if (session.owner.get() !== player || session.pending ||
+            unchanged(session.notified, items, set, advanced)) return
+
+        // One owner callback per burst. Never commit intermediate scans.
+        session.pending = true
+        val task = player.scheduler.run(plugin, {
+            session.pending = false
+            if (isCurrent(player, session)) dispatch(player, session)
+        }, null)
+        if (task == null) session.pending = false
+    }
+
+    private fun isCurrent(player: Player, session: Session): Boolean =
+        plugin.isEnabled && player.isOnline && setCache[player.uniqueId] === session
+
+    private fun dispatch(player: Player, session: Session) {
+        val items = player.inventory.armorContents.asList()
+        var current = getSetOn(items)
+        var advanced = isWearingAdvanced(items, current, emptyList())
+        val old = session.notified
+        if (unchanged(old, items, current, advanced)) return
+
+        // Commit each event immediately before dispatch so reentrant queries
+        // see the event actually being delivered, never an anticipated equip.
+        session.notified = null
+        val previous = old?.let { ArmorSets.getByID(it.id) }
+        if (previous != null) {
+            plugin.server.pluginManager.callEvent(PlayerArmorSetUnequipEvent(player, previous, old.advanced))
+            if (!isCurrent(player, session)) return
+            // An unequip listener may have replaced or removed the target.
+            val latest = player.inventory.armorContents.asList()
+            current = getSetOn(latest)
+            advanced = isWearingAdvanced(latest, current, emptyList())
+        }
+        if (current != null) {
+            session.notified = Worn(current.id, advanced, current.setRequirements)
+            plugin.server.pluginManager.callEvent(PlayerArmorSetEquipEvent(player, current, advanced))
+        }
+    }
 
     /**
      * Get armor set that entity is wearing.
